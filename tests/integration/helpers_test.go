@@ -108,12 +108,20 @@ func freePort(t *testing.T) int {
 func startProxy(t *testing.T, env testEnv) (addr string, stop func()) {
 	t.Helper()
 
+	return startProxyWithPoolMode(t, env, config.PoolModeSession)
+}
+
+func startProxyWithPoolMode(t *testing.T, env testEnv, mode config.PoolMode) (addr string, stop func()) {
+	t.Helper()
 	waitForPostgres(t, env)
 
 	cfg := config.Default()
-	cfg.ServerConfig.ListenAddr = fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	cfg.ServerConfig.Ports["write"] = config.PortConfig{
+		ListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)),
+		PoolMode:   string(mode),
+		SSLMode:    "never",
+	}
 	cfg.ServerConfig.AdminAddr = fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	cfg.ServerConfig.SSLMode = "never"
 	cfg.ServerConfig.MaxSessions = 10
 	cfg.ServerConfig.ClientIdleTimeout = 30
 
