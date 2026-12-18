@@ -162,11 +162,16 @@ func (m *mockProxyServer) RejectCompatReclassification(sql, poolMode string) dec
 	return decisions.Event{}
 }
 
-func (m *mockProxyServer) rejectCompatReclassificationCallCount() int {
-	return int(m.rejectCompatReclassificationCount.Load())
+func flushFrontend(t *testing.T, frontend *pgproto3.Frontend) {
+	t.Helper()
+	if err := frontend.Flush(); err != nil {
+		t.Fatalf("flush frontend: %v", err)
+	}
 }
 
 type mockUpstream struct {
+	flushes     atomic.Int32
+	releases    atomic.Int32
 	txStatus    byte
 	releaseFunc func()
 	responses   chan pgproto3.BackendMessage
@@ -181,6 +186,7 @@ func (m *mockUpstream) Send(msgs ...pgproto3.FrontendMessage) error {
 }
 
 func (m *mockUpstream) Flush() error {
+	m.flushes.Add(1)
 	return nil
 }
 
@@ -192,6 +198,7 @@ func (m *mockUpstream) Release() error {
 	if m.releaseFunc != nil {
 		m.releaseFunc()
 	}
+	m.releases.Add(1)
 	return nil
 }
 
@@ -1898,7 +1905,7 @@ func TestCompatReclassificationAfterRejectionSelectGets25P02(t *testing.T) {
 
 	// BEGIN + SELECT → replica lease.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -1915,7 +1922,7 @@ func TestCompatReclassificationAfterRejectionSelectGets25P02(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
@@ -1924,7 +1931,7 @@ func TestCompatReclassificationAfterRejectionSelectGets25P02(t *testing.T) {
 
 	// INSERT → reclassification rejection (25006 + RFQ{E}).
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv 25006: %v", err)
 	}
@@ -1934,7 +1941,7 @@ func TestCompatReclassificationAfterRejectionSelectGets25P02(t *testing.T) {
 
 	// SELECT 2 in failed-tx → 25P02 + RFQ{E} (catches §3.i).
 	frontend.Send(&pgproto3.Query{String: "SELECT 2"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	msg, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second)
 	if err != nil {
@@ -1977,7 +1984,7 @@ func TestCompatReclassificationBindExecuteSyncConsumed(t *testing.T) {
 
 	// BEGIN + SELECT → replica lease.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -1998,7 +2005,7 @@ func TestCompatReclassificationBindExecuteSyncConsumed(t *testing.T) {
 	frontend.Send(&pgproto3.Bind{PreparedStatement: "sel"})
 	frontend.Send(&pgproto3.Execute{Portal: ""})
 	frontend.Send(&pgproto3.Sync{})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	var msg pgproto3.BackendMessage
 	var err error
 	for i := 0; i < 4; i++ {
@@ -2010,7 +2017,7 @@ func TestCompatReclassificationBindExecuteSyncConsumed(t *testing.T) {
 	// Parse "INSERT" → reclassification rejection (25006, no RFQ).
 	frontend.Send(&pgproto3.Parse{Name: "ins", Query: "INSERT INTO foo VALUES (1)"})
 	frontend.Send(&pgproto3.Sync{}) // Sync triggers the RFQ
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	msg, err = recvWithTimeout(t, frontend, clientConn, 1*time.Second)
 	if err != nil {
@@ -2049,7 +2056,7 @@ func TestCompatReclassificationRollbackResets(t *testing.T) {
 
 	// BEGIN + SELECT → replica lease.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2066,7 +2073,7 @@ func TestCompatReclassificationRollbackResets(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
@@ -2075,7 +2082,7 @@ func TestCompatReclassificationRollbackResets(t *testing.T) {
 
 	// INSERT → reclassification rejection.
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv 25006: %v", err)
 	}
@@ -2090,7 +2097,7 @@ func TestCompatReclassificationRollbackResets(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "ROLLBACK"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	// Expect CommandComplete + RFQ{I} from upstream.
 	msg, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second)
@@ -2128,7 +2135,7 @@ func TestCompatReclassificationCommitNotRejected(t *testing.T) {
 
 	// BEGIN + SELECT → replica lease.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2147,7 +2154,7 @@ func TestCompatReclassificationCommitNotRejected(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
@@ -2156,7 +2163,7 @@ func TestCompatReclassificationCommitNotRejected(t *testing.T) {
 
 	// COMMIT — must NOT be rejected.
 	frontend.Send(&pgproto3.Query{String: "COMMIT"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	msg, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second)
 	if err != nil {
@@ -2192,7 +2199,7 @@ func TestCompatReclassificationRollbackNotRejected(t *testing.T) {
 	frontend := pgproto3.NewFrontend(clientConn, clientConn)
 
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2211,7 +2218,7 @@ func TestCompatReclassificationRollbackNotRejected(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
@@ -2219,7 +2226,7 @@ func TestCompatReclassificationRollbackNotRejected(t *testing.T) {
 	}
 
 	frontend.Send(&pgproto3.Query{String: "ROLLBACK"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv ROLLBACK CC: %v", err)
@@ -2299,7 +2306,7 @@ func TestCompatPostWriteWindowExplicitCommitOpensWindow(t *testing.T) {
 	frontend := pgproto3.NewFrontend(clientConn, clientConn)
 
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2316,21 +2323,20 @@ func TestCompatPostWriteWindowExplicitCommitOpensWindow(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "UPDATE foo SET x = 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv UPDATE #%d: %v", i, err)
 		}
 	}
 
-	// Enqueue COMMIT responses only after UPDATE's responses drained.
+	frontend.Send(&pgproto3.Query{String: "COMMIT"})
+	flushFrontend(t, frontend)
+	waitForCount(t, &upstream.flushes, 2)
 	upstream.enqueue(
 		&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")},
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
-
-	frontend.Send(&pgproto3.Query{String: "COMMIT"})
-	frontend.Flush()
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv COMMIT CC: %v", err)
 	}
@@ -2346,6 +2352,7 @@ func TestCompatPostWriteWindowExplicitCommitOpensWindow(t *testing.T) {
 		t.Fatalf("expected RFQ{I}, got RFQ{%c}", rfq.TxStatus)
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if !sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected post-write window to be active after write COMMIT")
 	}
@@ -2370,7 +2377,7 @@ func TestCompatPostWriteWindowImplicitCommitOpensWindow(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv INSERT CC: %v", err)
@@ -2387,6 +2394,7 @@ func TestCompatPostWriteWindowImplicitCommitOpensWindow(t *testing.T) {
 		t.Fatalf("expected RFQ{I}, got RFQ{%c}", rfq.TxStatus)
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if !sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected post-write window to be active after implicit write COMMIT")
 	}
@@ -2405,6 +2413,12 @@ func TestCompatPostWriteWindowExtendedProtocolOpensWindow(t *testing.T) {
 	mockSrv.leaseRole = "primary"
 	frontend := pgproto3.NewFrontend(clientConn, clientConn)
 
+	frontend.Send(&pgproto3.Parse{Name: "ins", Query: "INSERT INTO foo VALUES (1)"})
+	frontend.Send(&pgproto3.Bind{PreparedStatement: "ins"})
+	frontend.Send(&pgproto3.Execute{Portal: ""})
+	frontend.Send(&pgproto3.Sync{})
+	flushFrontend(t, frontend)
+	waitForCount(t, &upstream.flushes, 1)
 	upstream.enqueue(
 		&pgproto3.ParseComplete{},
 		&pgproto3.BindComplete{},
@@ -2412,18 +2426,13 @@ func TestCompatPostWriteWindowExtendedProtocolOpensWindow(t *testing.T) {
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
 
-	frontend.Send(&pgproto3.Parse{Name: "ins", Query: "INSERT INTO foo VALUES (1)"})
-	frontend.Send(&pgproto3.Bind{PreparedStatement: "ins"})
-	frontend.Send(&pgproto3.Execute{Portal: ""})
-	frontend.Send(&pgproto3.Sync{})
-	frontend.Flush()
-
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 2*time.Second); err != nil {
 			t.Fatalf("recv response #%d: %v", i, err)
 		}
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if !sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected post-write window to be active after extended write COMMIT")
 	}
@@ -2443,7 +2452,7 @@ func TestCompatPostWriteWindowRollbackDoesNotOpen(t *testing.T) {
 	frontend := pgproto3.NewFrontend(clientConn, clientConn)
 
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2460,7 +2469,7 @@ func TestCompatPostWriteWindowRollbackDoesNotOpen(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "UPDATE foo SET x = 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv UPDATE #%d: %v", i, err)
@@ -2471,14 +2480,9 @@ func TestCompatPostWriteWindowRollbackDoesNotOpen(t *testing.T) {
 	// Wait for the session to process the ROLLBACK Query first so
 	// awaitingRollbackResult is set before the upstream responses arrive.
 	frontend.Send(&pgproto3.Query{String: "ROLLBACK"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
-	for i := 0; i < 100; i++ {
-		if sess.awaitingRollbackResult {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForCount(t, &upstream.flushes, 2)
 	if !sess.awaitingRollbackResult {
 		t.Fatal("ROLLBACK not processed by session before enqueue")
 	}
@@ -2494,6 +2498,7 @@ func TestCompatPostWriteWindowRollbackDoesNotOpen(t *testing.T) {
 		t.Fatalf("recv ROLLBACK RFQ: %v", err)
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected post-write window NOT to be active after ROLLBACK")
 	}
@@ -2513,7 +2518,7 @@ func TestCompatPostWriteWindowReadOnlyCommitDoesNotOpen(t *testing.T) {
 	frontend := pgproto3.NewFrontend(clientConn, clientConn)
 
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2532,14 +2537,16 @@ func TestCompatPostWriteWindowReadOnlyCommitDoesNotOpen(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
 		}
 	}
 
-	// Enqueue COMMIT responses only after SELECT's responses drained.
+	frontend.Send(&pgproto3.Query{String: "COMMIT"})
+	flushFrontend(t, frontend)
+	waitForCount(t, &upstream.flushes, 2)
 	upstream.enqueue(
 		&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")},
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
@@ -2551,6 +2558,7 @@ func TestCompatPostWriteWindowReadOnlyCommitDoesNotOpen(t *testing.T) {
 		t.Fatalf("recv COMMIT RFQ: %v", err)
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected post-write window NOT to be active after read-only COMMIT")
 	}
@@ -2575,13 +2583,14 @@ func TestCompatPostWriteWindowSliding(t *testing.T) {
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv first INSERT #%d: %v", i, err)
 		}
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	firstOpenedAt := sess.postWriteWindow.OpenedAt
 	if firstOpenedAt.IsZero() {
 		t.Fatal("expected window to open after first INSERT")
@@ -2595,13 +2604,14 @@ func TestCompatPostWriteWindowSliding(t *testing.T) {
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (2)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv second INSERT #%d: %v", i, err)
 		}
 	}
 
+	waitForCount(t, &upstream.releases, 2)
 	secondOpenedAt := sess.postWriteWindow.OpenedAt
 	if secondOpenedAt.Equal(firstOpenedAt) {
 		t.Fatal("expected window OpenedAt to slide forward on second INSERT COMMIT")
@@ -2683,13 +2693,14 @@ func TestCompatPostWriteWindowDurationMsZero(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv INSERT #%d: %v", i, err)
 		}
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected window NOT active when DurationMs=0")
 	}
@@ -2727,7 +2738,7 @@ func TestCompatPostWriteWindowActiveStatePassed(t *testing.T) {
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
 	frontend.Send(&pgproto3.Query{String: "INSERT INTO foo VALUES (1)"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv INSERT #%d: %v", i, err)
@@ -2743,7 +2754,7 @@ func TestCompatPostWriteWindowActiveStatePassed(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT #%d: %v", i, err)
@@ -2771,7 +2782,7 @@ func TestCompatPostWriteWindowActiveStatePassed(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 2"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 4; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT2 #%d: %v", i, err)
@@ -2798,7 +2809,7 @@ func TestCompatPostWriteWindowUpstreamErrorThenRollbackDoesNotOpen(t *testing.T)
 
 	// BEGIN
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2815,7 +2826,7 @@ func TestCompatPostWriteWindowUpstreamErrorThenRollbackDoesNotOpen(t *testing.T)
 	)
 
 	frontend.Send(&pgproto3.Query{String: "UPDATE foo SET x = 1 WHERE id = 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
 	// Expect: ErrorResponse + RFQ{E} (BEGIN responses are swallowed).
 	msg, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second)
@@ -2837,7 +2848,10 @@ func TestCompatPostWriteWindowUpstreamErrorThenRollbackDoesNotOpen(t *testing.T)
 		t.Fatalf("expected RFQ{E}, got RFQ{%c}", rfq.TxStatus)
 	}
 
-	// Session state after upstream error.
+	// Hold the rollback response until we inspect the failed transaction.
+	frontend.Send(&pgproto3.Query{String: "ROLLBACK"})
+	flushFrontend(t, frontend)
+	waitForCount(t, &upstream.flushes, 2)
 	if sess.compatTxState != classifier.TxInFailedTransaction {
 		t.Fatalf("expected TxInFailedTransaction after upstream error, got %v", sess.compatTxState)
 	}
@@ -2845,15 +2859,6 @@ func TestCompatPostWriteWindowUpstreamErrorThenRollbackDoesNotOpen(t *testing.T)
 		t.Fatalf("expected TypeUnknown firstClass after error, got %v", sess.compatTransactionFirstClass)
 	}
 
-	// Enqueue ROLLBACK responses only after the error is confirmed.
-	frontend.Send(&pgproto3.Query{String: "ROLLBACK"})
-	frontend.Flush()
-	for i := 0; i < 100; i++ {
-		if sess.awaitingRollbackResult {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
 	if !sess.awaitingRollbackResult {
 		t.Fatal("ROLLBACK not processed before enqueue")
 	}
@@ -2878,6 +2883,7 @@ func TestCompatPostWriteWindowUpstreamErrorThenRollbackDoesNotOpen(t *testing.T)
 		t.Fatalf("expected RFQ{I}, got RFQ{%c}", rfq.TxStatus)
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected window NOT active after upstream error + ROLLBACK")
 	}
@@ -2899,7 +2905,7 @@ func TestCompatParseAfterWriteInTxInheritsWrite(t *testing.T) {
 
 	// BEGIN + SELECT → acquire primary, firstClass=Read.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -2917,7 +2923,7 @@ func TestCompatParseAfterWriteInTxInheritsWrite(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 3; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv SELECT resp #%d: %v", i, err)
@@ -2931,6 +2937,7 @@ func TestCompatParseAfterWriteInTxInheritsWrite(t *testing.T) {
 		t.Fatalf("expected RFQ{T}, got %T", msg)
 	}
 
+	waitForCount(t, &upstream.flushes, 1)
 	if sess.compatTxState != classifier.TxInTransactionRead {
 		t.Fatalf("expected TxInTransactionRead after SELECT, got %v", sess.compatTxState)
 	}
@@ -2940,15 +2947,9 @@ func TestCompatParseAfterWriteInTxInheritsWrite(t *testing.T) {
 	frontend.Send(&pgproto3.Bind{PreparedStatement: "u"})
 	frontend.Send(&pgproto3.Execute{Portal: ""})
 	frontend.Send(&pgproto3.Sync{})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
-	// Wait for the main loop to process Parse and update compatTxState.
-	for i := 0; i < 100; i++ {
-		if sess.compatTxState == classifier.TxInTransactionWrite {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForCount(t, &upstream.flushes, 2)
 	if sess.compatTxState != classifier.TxInTransactionWrite {
 		t.Fatalf("expected TxInTransactionWrite after Parse{UPDATE}, got %v", sess.compatTxState)
 	}
@@ -2984,7 +2985,7 @@ func TestCompatParseRollbackExistingUpstreamDoesNotOpenWindow(t *testing.T) {
 
 	// BEGIN + UPDATE → acquire primary, firstClass=Write.
 	frontend.Send(&pgproto3.Query{String: "BEGIN"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 		t.Fatalf("recv CC: %v", err)
 	}
@@ -3000,13 +3001,14 @@ func TestCompatParseRollbackExistingUpstreamDoesNotOpenWindow(t *testing.T) {
 	)
 
 	frontend.Send(&pgproto3.Query{String: "UPDATE foo SET x = 1"})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 	for i := 0; i < 2; i++ {
 		if _, err := recvWithTimeout(t, frontend, clientConn, 1*time.Second); err != nil {
 			t.Fatalf("recv UPDATE #%d: %v", i, err)
 		}
 	}
 
+	waitForCount(t, &upstream.flushes, 1)
 	if sess.compatTxState != classifier.TxInTransactionWrite {
 		t.Fatalf("expected TxInTransactionWrite after UPDATE, got %v", sess.compatTxState)
 	}
@@ -3016,15 +3018,9 @@ func TestCompatParseRollbackExistingUpstreamDoesNotOpenWindow(t *testing.T) {
 	frontend.Send(&pgproto3.Bind{PreparedStatement: "r"})
 	frontend.Send(&pgproto3.Execute{Portal: ""})
 	frontend.Send(&pgproto3.Sync{})
-	frontend.Flush()
+	flushFrontend(t, frontend)
 
-	// Wait for session to process the Parse{ROLLBACK} and set awaitingRollbackResult.
-	for i := 0; i < 100; i++ {
-		if sess.awaitingRollbackResult {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForCount(t, &upstream.flushes, 2)
 	if !sess.awaitingRollbackResult {
 		t.Fatal("expected awaitingRollbackResult after Parse{ROLLBACK}")
 	}
@@ -3043,6 +3039,7 @@ func TestCompatParseRollbackExistingUpstreamDoesNotOpenWindow(t *testing.T) {
 		}
 	}
 
+	waitForCount(t, &upstream.releases, 1)
 	if sess.postWriteWindow.Active(time.Now()) {
 		t.Fatal("expected window NOT active after Parse{ROLLBACK}")
 	}
