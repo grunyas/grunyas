@@ -47,6 +47,7 @@ type Session struct {
 	upstreamCtx    context.Context
 	upstreamCancel context.CancelFunc
 	upstreamDone   chan struct{}
+	boundaries     leaseBoundaries
 
 	releaseCh chan struct{}
 
@@ -266,10 +267,9 @@ func (sess *Session) Run() {
 			}
 
 			shouldDetach := false
-			if sess.poolMode == config.PoolModeTransaction {
-				if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok && rfq.TxStatus == 'I' {
-					shouldDetach = true
-				}
+			if rfq, ok := msg.(*pgproto3.ReadyForQuery); ok {
+				shouldDetach = sess.boundaries.ready(rfq.TxStatus) &&
+					sess.poolMode == config.PoolModeTransaction
 			}
 
 			if !shouldDetach {
@@ -454,6 +454,7 @@ func (sess *Session) Run() {
 					sess.log.Error("error processing message", zap.Error(err))
 					return
 				}
+				sess.boundaries.sent(msg)
 				if switchMode {
 					sess.switchToSessionMode("session state detected")
 				}
@@ -465,7 +466,7 @@ func (sess *Session) Run() {
 				// immediate processing. CopyDone and CopyFail terminate a
 				// COPY IN stream and must flush so the backend can finalize.
 				switch msg.(type) {
-				case *pgproto3.Query, *pgproto3.Sync, *pgproto3.Flush, *pgproto3.CopyDone, *pgproto3.CopyFail:
+				case *pgproto3.Query, *pgproto3.FunctionCall, *pgproto3.Sync, *pgproto3.Flush, *pgproto3.CopyDone, *pgproto3.CopyFail:
 					if err := sess.upstream.Flush(); err != nil {
 						sess.log.Error("failed to flush upstream", zap.Error(err))
 						return
@@ -598,6 +599,7 @@ func (sess *Session) acquireUpstream() error {
 
 	upstreamCtx, upstreamCancel := context.WithCancel(sess.ctx)
 	sess.upstream = upstream
+	sess.boundaries = leaseBoundaries{}
 	sess.upstreamCtx = upstreamCtx
 	sess.upstreamCancel = upstreamCancel
 	done := make(chan struct{})
@@ -949,6 +951,7 @@ func (sess *Session) handleCompatSQL(msg pgproto3.FrontendMessage, sql string) (
 func (sess *Session) setUpstreamLease(lease *types.UpstreamLease) {
 	upstreamCtx, upstreamCancel := context.WithCancel(sess.ctx)
 	sess.upstream = lease.Client
+	sess.boundaries = leaseBoundaries{}
 	sess.upstreamCtx = upstreamCtx
 	sess.upstreamCancel = upstreamCancel
 	done := make(chan struct{})

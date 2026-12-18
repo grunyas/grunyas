@@ -215,32 +215,40 @@ func TestTransitionEventPublished(t *testing.T) {
 	// Dwell=0 on health filter + LivenessDown → clean→active in one call
 	eng.EvaluateNode(nv, false)
 
-	select {
-	case msg := <-sub.Ch:
-		te, ok := msg.(decisions.TransitionEvent)
-		if !ok {
-			t.Fatalf("expected TransitionEvent, got %T", msg)
+	// Default policies can publish transitions before the policy under test.
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case msg := <-sub.Ch:
+			te, ok := msg.(decisions.TransitionEvent)
+			if !ok {
+				t.Fatalf("expected TransitionEvent, got %T", msg)
+			}
+			if te.PolicyName != "test-health" {
+				continue
+			}
+			if te.EventID == "" {
+				t.Fatal("expected EventID to be stamped by bus.Publish")
+			}
+			if te.SchemaVersion != decisions.SchemaVersion {
+				t.Fatalf("expected SchemaVersion %q, got %q", decisions.SchemaVersion, te.SchemaVersion)
+			}
+			if te.Timestamp.IsZero() {
+				t.Fatal("expected Timestamp to be stamped by bus.Publish")
+			}
+			if te.FromState != "clean" {
+				t.Fatalf("expected FromState=clean, got %q", te.FromState)
+			}
+			if te.ToState != "active" {
+				t.Fatalf("expected ToState=active, got %q", te.ToState)
+			}
+			if te.NodeID != "replica-1" {
+				t.Fatalf("expected NodeID=replica-1, got %q", te.NodeID)
+			}
+			return
+		case <-deadline:
+			t.Fatal("timeout waiting for test-health transition event on bus")
 		}
-		if te.EventID == "" {
-			t.Fatal("expected EventID to be stamped by bus.Publish")
-		}
-		if te.SchemaVersion != decisions.SchemaVersion {
-			t.Fatalf("expected SchemaVersion %q, got %q", decisions.SchemaVersion, te.SchemaVersion)
-		}
-		if te.Timestamp.IsZero() {
-			t.Fatal("expected Timestamp to be stamped by bus.Publish")
-		}
-		if te.FromState != "clean" {
-			t.Fatalf("expected FromState=clean, got %q", te.FromState)
-		}
-		if te.ToState != "active" {
-			t.Fatalf("expected ToState=active, got %q", te.ToState)
-		}
-		if te.NodeID != "replica-1" {
-			t.Fatalf("expected NodeID=replica-1, got %q", te.NodeID)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for transition event on bus")
 	}
 }
 
